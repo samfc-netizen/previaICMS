@@ -204,92 +204,126 @@ def parse_pdf(pdf_source) -> Tuple[Dict, pd.DataFrame, pd.DataFrame]:
 
 def make_analysis(df: pd.DataFrame) -> List[str]:
     lines = []
+
     total_pagar = df.loc[df["Apuração Final"] > 0, "Apuração Final"].sum()
     total_credito = abs(df.loc[df["Apuração Final"] < 0, "Apuração Final"].sum())
-    saldo_liquido = df["Apuração Final"].sum()
     total_vendas = df["Vendas"].sum()
     total_compras = df["Compras"].sum()
-    qtd_empresas = len(df)
-    qtd_pagar = int((df["Apuração Final"] > 0).sum())
-    qtd_credor = int((df["Apuração Final"] < 0).sum())
-    qtd_zerado = int((df["Apuração Final"] == 0).sum())
 
-    if saldo_liquido > 0:
-        lines.append(
-            f"No consolidado dos PDFs analisados, o grupo apresenta **ICMS líquido a pagar de {money(saldo_liquido)}**. "
-            f"Esse valor representa o efeito final entre empresas com imposto a recolher e empresas com saldo credor."
-        )
-    elif saldo_liquido < 0:
-        lines.append(
-            f"No consolidado dos PDFs analisados, o grupo apresenta **saldo credor líquido de {money(abs(saldo_liquido))}**. "
-            f"Isso indica que, no conjunto analisado, os créditos superam os débitos apurados."
-        )
-    else:
-        lines.append(
-            "No consolidado dos PDFs analisados, a apuração ficou **zerada**, sem pressão líquida de pagamento nem saldo credor consolidado."
-        )
+    empresas_pagar = df[df["Apuração Final"] > 0].sort_values("Apuração Final", ascending=False)
+    empresas_credor = df[df["Apuração Final"] < 0].copy()
+    empresas_credor["Saldo Credor Disponível"] = empresas_credor["Apuração Final"].abs()
+    empresas_credor = empresas_credor.sort_values("Saldo Credor Disponível", ascending=False)
+    empresas_zeradas = df[df["Apuração Final"] == 0].sort_values("Empresa")
+
+    qtd_empresas = len(df)
+    qtd_pagar = len(empresas_pagar)
+    qtd_credor = len(empresas_credor)
+    qtd_zerado = len(empresas_zeradas)
 
     lines.append(
         f"Foram analisadas **{qtd_empresas} empresa(s)**: **{qtd_pagar}** com ICMS a pagar, "
         f"**{qtd_credor}** com saldo credor e **{qtd_zerado}** zerada(s)."
     )
 
-    if total_pagar:
-        maior = df[df["Apuração Final"] > 0].sort_values("Apuração Final", ascending=False).iloc[0]
-        participacao = maior["Apuração Final"] / total_pagar if total_pagar else 0
-        lines.append(
-            f"O maior impacto de imposto a pagar está em **{maior['Empresa']}**, com **{money(maior['Apuração Final'])}**, "
-            f"representando **{pct(participacao)}** de todo o ICMS a pagar identificado."
+    if total_pagar > 0:
+        lista_pagar = "; ".join(
+            f"**{row['Empresa']}** ({money(row['Apuração Final'])})"
+            for _, row in empresas_pagar.iterrows()
         )
+        lines.append(f"**ICMS a pagar:** o total previsto é de **{money(total_pagar)}**. Empresas que vão pagar: {lista_pagar}.")
+    else:
+        lines.append("**ICMS a pagar:** não há empresa com imposto previsto para recolhimento nos PDFs analisados.")
 
-    if total_credito:
-        maior_credito = (
-            df[df["Apuração Final"] < 0]
-            .assign(Credor=lambda x: x["Apuração Final"].abs())
-            .sort_values("Credor", ascending=False)
-            .iloc[0]
+    if total_credito > 0:
+        lista_credor = "; ".join(
+            f"**{row['Empresa']}** ({money(row['Saldo Credor Disponível'])})"
+            for _, row in empresas_credor.iterrows()
         )
-        participacao_credito = abs(maior_credito["Apuração Final"]) / total_credito if total_credito else 0
-        lines.append(
-            f"O maior saldo credor está em **{maior_credito['Empresa']}**, com **{money(abs(maior_credito['Apuração Final']))}**, "
-            f"equivalente a **{pct(participacao_credito)}** do saldo credor total."
-        )
+        lines.append(f"**Saldo credor:** o total identificado é de **{money(total_credito)}**. Empresas que não vão pagar e ficarão com crédito: {lista_credor}.")
+    else:
+        lines.append("**Saldo credor:** nenhuma empresa apresentou saldo credor nos PDFs analisados.")
 
-    if total_vendas:
-        ratio_pagar = total_pagar / total_vendas
-        ratio_liquido = saldo_liquido / total_vendas
-        lines.append(
-            f"O ICMS a pagar bruto representa **{pct(ratio_pagar)}** das vendas analisadas. "
-            f"Já o resultado líquido da apuração representa **{pct(ratio_liquido)}** das vendas."
-        )
+    if qtd_zerado:
+        lista_zeradas = "; ".join(f"**{row['Empresa']}**" for _, row in empresas_zeradas.iterrows())
+        lines.append(f"**Empresas zeradas:** {lista_zeradas}.")
 
     if total_compras and total_vendas:
         relacao_cv = total_compras / total_vendas
         lines.append(
-            f"A relação entre compras e vendas no período é de **{pct(relacao_cv)}**. "
-            "Quando essa relação cai, tende a haver menor geração de crédito de ICMS sobre compras, aumentando a chance de imposto a pagar."
+            f"A relação entre **Compras Geral** e **Vendas Geral** no período é de **{pct(relacao_cv)}**. "
+            "Quanto menor essa relação, menor tende a ser a geração de crédito de ICMS pelas entradas, aumentando a chance de imposto a pagar."
         )
 
-    if total_pagar > total_credito:
+    # Simulação gerencial de compensação entre empresas/filiais por emissão de notas.
+    # A lógica abaixo não altera a apuração; apenas indica onde existe crédito suficiente para neutralizar débitos.
+    if total_pagar > 0 and total_credito > 0:
+        pagamentos_restantes = [
+            {"Empresa": row["Empresa"], "Valor": float(row["Apuração Final"])}
+            for _, row in empresas_pagar.iterrows()
+        ]
+        creditos_disponiveis = [
+            {"Empresa": row["Empresa"], "Valor": float(row["Saldo Credor Disponível"])}
+            for _, row in empresas_credor.iterrows()
+        ]
+
+        movimentos = []
+        for devedor in pagamentos_restantes:
+            necessidade = devedor["Valor"]
+            for credor in creditos_disponiveis:
+                if necessidade <= 0:
+                    break
+                if credor["Valor"] <= 0:
+                    continue
+                aporte = min(necessidade, credor["Valor"])
+                movimentos.append((credor["Empresa"], devedor["Empresa"], aporte))
+                credor["Valor"] -= aporte
+                necessidade -= aporte
+            devedor["Valor Pós Simulação"] = necessidade
+
+        total_coberto = sum(m[2] for m in movimentos)
+        saldo_ainda_pagar = sum(max(0, item.get("Valor Pós Simulação", item["Valor"])) for item in pagamentos_restantes)
+        credito_sobrando = sum(max(0, item["Valor"]) for item in creditos_disponiveis)
+
+        if movimentos:
+            detalhe_mov = "; ".join(
+                f"**{origem}** poderia aportar até **{money(valor)}** para **{destino}**"
+                for origem, destino, valor in movimentos
+            )
+            lines.append(
+                f"**Simulação entre filiais:** existe potencial de aproveitamento de crédito de **{money(total_coberto)}** por meio de emissão de notas entre empresas/filiais com saldo credor e empresas/filiais com ICMS a pagar. "
+                f"Sugestão gerencial: {detalhe_mov}."
+            )
+
+        if saldo_ainda_pagar <= 0:
+            lines.append(
+                f"Após essa simulação, o crédito disponível seria suficiente para que nenhuma filial analisada fique com ICMS a pagar. Ainda restaria crédito estimado de **{money(credito_sobrando)}**."
+            )
+        else:
+            lines.append(
+                f"Mesmo após a simulação de aporte de créditos, ainda restaria ICMS a pagar estimado de **{money(saldo_ainda_pagar)}**."
+            )
+    elif total_pagar > 0 and total_credito == 0:
         lines.append(
-            "**Leitura gerencial:** o cenário exige atenção de caixa e planejamento antes do fechamento. "
-            "Vale revisar se todas as notas de compra foram escrituradas, se há créditos aproveitáveis e se existem estratégias comerciais ou de compras que possam reduzir a pressão do imposto."
+            "**Simulação entre filiais:** não há saldo credor identificado nos PDFs analisados para possível aporte via emissão de notas."
         )
-    elif total_credito > total_pagar:
+    elif total_pagar == 0 and total_credito > 0:
         lines.append(
-            "**Leitura gerencial:** o cenário é confortável do ponto de vista de ICMS, pois o saldo credor supera os valores a pagar. "
-            "Ainda assim, é importante acompanhar se esse crédito será consumido nos próximos períodos ou se está concentrado em uma empresa específica."
+            "**Simulação entre filiais:** como nenhuma empresa apresentou ICMS a pagar, não há necessidade de aporte de crédito entre filiais neste momento."
         )
     else:
         lines.append(
-            "**Leitura gerencial:** o cenário está equilibrado. A recomendação é acompanhar diariamente novas entradas e saídas até o fechamento fiscal."
+            "**Simulação entre filiais:** não há ICMS a pagar nem saldo credor relevante nos PDFs analisados."
         )
 
     lines.append(
-        "Use este painel como prévia gerencial. Antes do recolhimento, confira com a contabilidade se existem ajustes fiscais, saldo anterior, crédito outorgado, ST ou lançamentos manuais fora do PDF."
+        "**Atenção fiscal:** essa sugestão é uma leitura gerencial para planejamento. Antes de emitir notas entre empresas/filiais, valide com a contabilidade se a operação possui lastro real, CFOP adequado, tributação correta, regras estaduais aplicáveis e documentação fiscal suficiente."
+    )
+
+    lines.append(
+        "Use este painel como prévia gerencial. Antes do recolhimento, confira se todas as notas de compra foram escrituradas e se existem ajustes fiscais, saldo anterior, crédito outorgado, ST ou lançamentos manuais fora do PDF."
     )
     return lines
-
 
 def destacar_linha_status(row):
     status = row.get("Status", "")
@@ -455,14 +489,19 @@ vendas_df = pd.concat(all_vendas, ignore_index=True) if all_vendas else pd.DataF
 
 # Cards consolidados
 st.subheader("Resumo Consolidado")
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Compras", money(resumo["Compras"].sum()))
-col2.metric("Vendas", money(resumo["Vendas"].sum()))
-col3.metric("ICMS a pagar", money(resumo.loc[resumo["Apuração Final"] > 0, "Apuração Final"].sum()))
-col4.metric("Saldo credor", money(abs(resumo.loc[resumo["Apuração Final"] < 0, "Apuração Final"].sum())))
+empresas_credoras_card = resumo.loc[resumo["Apuração Final"] < 0, "Empresa"].tolist()
+texto_empresas_credoras = ", ".join(empresas_credoras_card) if empresas_credoras_card else "Nenhuma empresa com saldo credor"
 
-saldo_liquido = resumo["Apuração Final"].sum()
-st.metric("Resultado líquido consolidado", money(saldo_liquido), help="Positivo = ICMS a pagar | Negativo = saldo credor líquido")
+col1, col2, col3, col4 = st.columns(4)
+with col1:
+    st.metric("Compras Geral", money(resumo["Compras"].sum()))
+with col2:
+    st.metric("Vendas Geral", money(resumo["Vendas"].sum()))
+with col3:
+    st.metric("ICMS a Pagar Geral", money(resumo.loc[resumo["Apuração Final"] > 0, "Apuração Final"].sum()))
+with col4:
+    st.metric("Saldo Credor Geral", money(abs(resumo.loc[resumo["Apuração Final"] < 0, "Apuração Final"].sum())))
+    st.caption(f"Empresas com saldo credor: {texto_empresas_credoras}")
 
 # Tabela principal
 st.subheader("Situação por Empresa")
